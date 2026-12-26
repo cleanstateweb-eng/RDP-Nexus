@@ -46,6 +46,7 @@ class Settings:
     resume_policy: str = "auto"
     key_timing: str = "normal"
     background_input: bool = True  # keep the session active while you use other apps
+    unlock_enabled: bool = False   # type the saved password into the remote lock screen (credentials.py)
     minimize_to: str = "taskbar"
     always_on_top: bool = True
     expanded: bool = False
@@ -111,6 +112,7 @@ def validate(raw: dict) -> Settings:
         resume_policy=_choice(raw.get("resume_policy"), d.resume_policy, RESUME_POLICIES),
         key_timing=_choice(raw.get("key_timing"), d.key_timing, KEY_TIMINGS),
         background_input=_flag(raw.get("background_input"), d.background_input),
+        unlock_enabled=_flag(raw.get("unlock_enabled"), d.unlock_enabled),
         minimize_to=_choice(raw.get("minimize_to"), d.minimize_to, MINIMIZE_TARGETS),
         always_on_top=_flag(raw.get("always_on_top"), d.always_on_top),
         expanded=_flag(raw.get("expanded"), d.expanded),

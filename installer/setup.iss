@@ -88,6 +88,8 @@ Filename: "{app}\{#AppExe}"; Flags: nowait; Check: ShouldLaunch and not HaveNewe
 [UninstallDelete]
 ; Log files are app-generated; user settings in %APPDATA%\RDP Nexus are kept.
 Type: filesandordirs; Name: "{localappdata}\RDP Nexus\logs"
+; The saved auto-unlock password (DPAPI-encrypted) never outlives the app.
+Type: files; Name: "{userappdata}\RDP Nexus\unlock.dat"
 
 [Code]
 // "Always install the newest version":

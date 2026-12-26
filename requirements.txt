@@ -2,3 +2,11 @@
 customtkinter>=5.2.2,<7
 pystray>=0.19.5,<0.20
 Pillow>=10.0,<14
+# Windows' built-in text recognition (auto-unlock reads the remote lock screen); ships its own PyInstaller hooks
+winrt-runtime>=3,<5
+winrt-Windows.Foundation>=3
+winrt-Windows.Foundation.Collections>=3
+winrt-Windows.Globalization>=3
+winrt-Windows.Graphics.Imaging>=3
+winrt-Windows.Media.Ocr>=3
+winrt-Windows.Storage.Streams>=3

@@ -1,8 +1,12 @@
 """Keyboard navigation: a curated allow-list of shortcuts, the app shuffler, and
 the code that sends one chord through the safety gate.
 
-Only the keys defined here can ever be sent: no Win key, no Esc/Delete/F-keys
-or letters, so nothing can lock, close or type into anything.  The static
+Only the keys defined here can ever be sent by navigation: no Win key, no
+Esc/Delete/F-keys or letters, so nothing can lock, close or type into anything.
+The one exception lives in unlock.py: when auto-unlock is switched on and the
+remote lock screen is recognised, it sends its own few keys (Ctrl, Ctrl+Alt+End,
+Esc, Enter, Backspace) and types the saved password, through the same per-key
+checks (KeyboardNavigator.send_steps).  The static
 shortcuts never include Alt+Tab.  Alt+Tab / Alt+Shift+Tab are sent only to an
 RDP window that is in front AND whose client is set to pass Windows key
 combinations to the remote PC (see rdp_settings.py); if that setting is ever
@@ -115,8 +119,12 @@ MIN_APPS, MAX_APPS = 2, 20
 # --- pure helpers ---------------------------------------------------------------
 @dataclass(frozen=True)
 class KeyEvent:
-    key: str
+    key: str | Key   # a name from KEYS, or a Key (only unlock.py builds those)
     down: bool
+
+
+def key_of(key: str | Key) -> Key:
+    return key if isinstance(key, Key) else KEYS[key]
 
 
 def build_chord(keys: tuple[str, ...], repeat: int = 1) -> list[KeyEvent]:
@@ -150,7 +158,7 @@ def chord_text(keys: tuple[str, ...], repeat: int = 1) -> str:
 def to_inputs(events: list[KeyEvent]) -> list[w.INPUT]:
     inputs = []
     for ev in events:
-        key = KEYS[ev.key]
+        key = key_of(ev.key)
         flags = w.KEYEVENTF_SCANCODE
         if key.extended:
             flags |= w.KEYEVENTF_EXTENDEDKEY
@@ -247,6 +255,15 @@ PACING = {
 KEY_TIMINGS = {"normal": "Normal", "slow": "Slow"}
 _MODIFIER_STEP_MS = 20
 _GATE_NAMES = {"ctrl": "Ctrl", "shift": "Shift", "alt": "Alt"}
+# Scan code -> the name SafetyGate.held_keys() reports while that key is down.
+_MODIFIER_SCANS = {0x1D: "Ctrl", 0x2A: "Shift", 0x36: "Shift", 0x38: "Alt"}
+
+
+def gate_name(key: str | Key) -> str | None:
+    """How the safety gate names this key while it is held (None if it isn't a modifier)."""
+    if isinstance(key, Key):
+        return _MODIFIER_SCANS.get(key.scan)
+    return _GATE_NAMES.get(key)
 
 
 @dataclass(frozen=True)
@@ -321,7 +338,7 @@ class KeyboardNavigator:
         since = self.gate.seconds_since_user_activity()
         if since is not None and since < self._clock() - started:
             return "user_active", "you used the keyboard or mouse"
-        ours = {_GATE_NAMES[k] for k in held if k in _GATE_NAMES}
+        ours = {gate_name(k) for k in held} - {None}
         foreign = [k for k in self.gate.held_keys() if k not in ours] + self.gate.held_buttons()
         if foreign:
             return "held", f"{', '.join(foreign)} was pressed"
@@ -335,12 +352,19 @@ class KeyboardNavigator:
 
     def send_chord(self, target: RdpWindow, keys: tuple[str, ...], idle_guard_s: float, repeat: int = 1,
                    pacing: Pacing = PACING["normal"], cancel=None) -> ActionResult:
-        text = chord_text(keys, repeat)
+        return self.send_steps(target, paced_steps(keys, repeat, pacing), idle_guard_s, chord_text(keys, repeat),
+                               cancel)
+
+    def send_steps(self, target: RdpWindow, steps: list[Step], idle_guard_s: float, text: str,
+                   cancel=None) -> ActionResult:
+        """Send prepared key events one at a time, each through the per-key checks.
+
+        `text` names the action in results and logs; for the unlock password it is a fixed label,
+        never the characters."""
         verdict = self.gate.check_keyboard(target, idle_guard_s)
         if not verdict.ok:
             return ActionResult(False, verdict.code, f"Skipped {text}: {verdict.message}")
-        steps = paced_steps(keys, repeat, pacing)
-        held: list[str] = []
+        held: list = []
         started = self._clock()
         try:
             for step in steps:

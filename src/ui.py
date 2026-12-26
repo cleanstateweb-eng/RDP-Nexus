@@ -10,6 +10,7 @@ import ctypes
 import logging
 import os
 import queue
+import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
@@ -30,6 +31,7 @@ from settings import (
     INTERVAL_MAX, INTERVAL_MIN, MINIMIZE_TARGETS, POINTER_INTERVAL_MAX, POINTER_INTERVAL_MIN, POINTER_RANGE_MAX,
     POINTER_RANGE_MIN, SettingsStore,
 )
+from credentials import CredentialStore
 from system_tray import TrayIcon
 from window_detection import RdpWindow, WindowInspector
 
@@ -189,13 +191,14 @@ class NexusPanel(ctk.CTk):
     POLL_MS = 200
 
     def __init__(self, store: SettingsStore, engine: AutomationEngine, inspector: WindowInspector,
-                 start_hidden: bool = False):
+                 credentials: CredentialStore | None = None, start_hidden: bool = False):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
         super().__init__(fg_color=C["bg"])
         self.store = store
         self.engine = engine
         self.inspector = inspector
+        self.credentials = credentials or CredentialStore()
         self.settings = store.current
         self._tray_events: queue.Queue[str] = queue.Queue()
         self._save_after = None
@@ -230,6 +233,7 @@ class NexusPanel(ctk.CTk):
         if start_hidden:  # launched at sign-in: start minimized (to the taskbar unless set to tray)
             self.after(120, self.minimize)
         self.refresh_targets()
+        threading.Thread(target=self._probe_unlock, name="rdpnexus-ocr-probe", daemon=True).start()
         self.after(self.POLL_MS, self._poll)
 
     # ----------------------------------------------------------------- setup
@@ -503,6 +507,60 @@ class NexusPanel(ctk.CTk):
                      font=self.f_small, text_color=C["faint"], wraplength=380, justify="left",
                      anchor="w").pack(fill="x", pady=(8, 0))
 
+        # --- Unlock ------------------------------------------------------------------
+        u = self._tab(tabs, "Unlock")
+        row = self._row(u, "Auto-unlock", "When the remote PC shows its Windows lock screen, RDP Nexus gets past "
+                                          "it with the password saved below, then carries on. It checks while "
+                                          "the RDP window is visible and every time it comes forward for an app "
+                                          "switch. Off by default.")
+        self.sw_unlock = self._switch(row, "Unlock the remote PC when it locks", self._on_unlock)
+        self.sw_unlock.pack(side="left")
+        row = self._row(u, "Password", "The remote PC's Windows password (or PIN). It is encrypted for your "
+                                       "Windows account (DPAPI), stored apart from the settings, and never shown "
+                                       "or logged.")
+        self.pw_entry = ctk.CTkEntry(row, show="•", width=150, height=28, font=self.f_small,
+                                     fg_color=C["surface2"], border_color=C["border"], text_color=C["text"],
+                                     placeholder_text="remote PC password", placeholder_text_color=C["faint"])
+        self.pw_entry.pack(side="left")
+        self.pw_entry.bind("<Return>", lambda _e: self._save_password())
+        self.btn_pw_save = ctk.CTkButton(row, text="Save", font=self.f_small, height=28, width=54, corner_radius=8,
+                                         fg_color=C["accent"], hover_color=C["accent_hover"], text_color="#FFFFFF",
+                                         command=self._save_password)
+        self.btn_pw_save.pack(side="left", padx=(6, 0))
+        self.btn_pw_forget = ctk.CTkButton(row, text="Forget", font=self.f_small, height=28, width=58,
+                                           corner_radius=8, fg_color=C["surface2"], hover_color=C["hover"],
+                                           text_color=C["text"], command=self._forget_password)
+        self.btn_pw_forget.pack(side="left", padx=(4, 0))
+        Tooltip(self.btn_pw_forget, "Delete the saved password from this PC")
+        row = self._row(u, "")
+        self.pw_state_lbl = ctk.CTkLabel(row, text="", font=self.f_small, text_color=C["muted"], anchor="w",
+                                         wraplength=270, justify="left")
+        self.pw_state_lbl.pack(side="left", fill="x", expand=True)
+        row = self._row(u, "Remote PC")
+        self.unlock_dot = ctk.CTkLabel(row, text="●", text_color=C["stopped"], font=self.f_body, width=14)
+        self.unlock_dot.pack(side="left")
+        self.unlock_lbl = ctk.CTkLabel(row, text="", font=self.f_small, text_color=C["muted"], anchor="w",
+                                       wraplength=255, justify="left")
+        self.unlock_lbl.pack(side="left", padx=(4, 0), fill="x", expand=True)
+        row = self._row(u, "Check it")
+        self.btn_check = ctk.CTkButton(row, text="Check now", font=self.f_small, height=28, width=110,
+                                       corner_radius=8, fg_color=C["surface2"], hover_color=C["hover"],
+                                       text_color=C["text"], command=self.check_lock_now)
+        self.btn_check.pack(side="left")
+        ctk.CTkLabel(row, text="then keep still for a moment", font=self.f_small,
+                     text_color=C["faint"]).pack(side="left", padx=(8, 0))
+        Tooltip(self.btn_check, "Looks at the remote screen now (the RDP window comes forward for a moment if it "
+                                "is behind other windows) and says in the Log tab whether it is locked. If it is "
+                                "and auto-unlock is on, it unlocks it.")
+        ctk.CTkLabel(u, text="It reads the RDP window with Windows' own text recognition, on this PC only. The "
+                             "password is typed only into the remote lock screen, with this PC's keyboard layout. "
+                             "If the remote PC rejects it, auto-unlock stops until you save the password again, so "
+                             "your account is never locked out by repeated tries. Use it only where your "
+                             "organisation allows it.",
+                     font=self.f_small, text_color=C["faint"], wraplength=380, justify="left",
+                     anchor="w").pack(fill="x", pady=(8, 0))
+        self._ocr_problem = None  # filled in by _check_unlock_available after the window is shown
+
         # --- Options -----------------------------------------------------------------
         o = self._tab(tabs, "Options")
         row = self._row(o, "Background", "On: keeps the RDP session active while you use other apps, with the "
@@ -562,6 +620,8 @@ class NexusPanel(ctk.CTk):
         self.sw_pointer.select() if s.pointer_enabled else self.sw_pointer.deselect()
         self.sw_topmost.select() if s.always_on_top else self.sw_topmost.deselect()
         self.sw_background.select() if s.background_input else self.sw_background.deselect()
+        self.sw_unlock.select() if s.unlock_enabled else self.sw_unlock.deselect()
+        self._update_pw_state()
         self._update_test_hint()
         (self.sw_startup.select() if autostart.is_enabled() else self.sw_startup.deselect())
         self.seg_mode.set(MODES[s.mode])
@@ -674,6 +734,72 @@ class NexusPanel(ctk.CTk):
         want = bool(self.sw_startup.get())
         if not autostart.set_enabled(want):
             self.sw_startup.deselect() if want else self.sw_startup.select()
+
+    # ----------------------------------------------------------------- auto-unlock
+    def _probe_unlock(self):
+        """Background thread: load Windows text recognition once, so the UI thread never waits on it."""
+        unlocker = getattr(self.engine, "unlocker", None)
+        if unlocker is None:
+            self._ocr_problem = "not available in this build"
+            return
+        try:
+            self._ocr_problem = "" if unlocker.available else (unlocker.problem or "text recognition unavailable")
+        except Exception:
+            log.exception("Could not check text recognition")
+            self._ocr_problem = "Windows text recognition could not be loaded"
+
+    def _on_unlock(self):
+        want = bool(self.sw_unlock.get())
+        if want and not self.credentials.has_password():
+            self.pw_entry.focus_set()
+            self._flash_detail("Auto-unlock is on: now save the remote PC's password")
+        self._apply(unlock_enabled=want)
+
+    def _save_password(self):
+        password = self.pw_entry.get()
+        if not password:
+            self._flash_detail("Type the remote PC's password first")
+            self.pw_entry.focus_set()
+            return
+        try:
+            self.credentials.save(password)
+        except ValueError as exc:
+            self._flash_detail(f"Not saved: {exc}")
+            return
+        except OSError:
+            log.exception("Could not save the unlock password")
+            self._flash_detail("Not saved: Windows could not encrypt or write it (see the log)")
+            return
+        finally:
+            password = None  # noqa: F841 - don't keep the plain text around
+        self.pw_entry.delete(0, "end")
+        self.focus_set()  # leave the field so its placeholder comes back
+        self.engine.unlock_password_changed()
+        problem = self.engine.unlocker.check_password(self.engine.target) if self.engine.unlocker else None
+        self._update_pw_state(problem)
+        self._flash_detail("Password saved, encrypted for your Windows account"
+                           if not problem else f"Saved, but {problem}")
+
+    def _forget_password(self):
+        self.credentials.clear()
+        self.pw_entry.delete(0, "end")
+        self.engine.unlock_password_changed()
+        self._update_pw_state()
+        self._flash_detail("Saved password deleted from this PC")
+
+    def _update_pw_state(self, problem: str | None = None):
+        if self.credentials.has_password():
+            text, color = "Saved · encrypted for your Windows account", C["running"]
+            if problem:
+                text, color = f"Saved, but {problem}", C["unavailable"]
+        else:
+            text, color = "No password saved", C["muted"]
+        self._set(self.pw_state_lbl, text=text, text_color=color)
+        self._set(self.btn_pw_forget, state="normal" if self.credentials.has_password() else "disabled")
+
+    def check_lock_now(self):
+        if self.engine.check_lock_now():
+            self._flash_detail("Checking the remote screen: keep still for a moment…")
 
     def toggle_keyboard(self):
         self._apply(keyboard_enabled=not self.settings.keyboard_enabled)
@@ -972,6 +1098,25 @@ class NexusPanel(ctk.CTk):
         state_text = snap.pointer_state.value if snap.pointer_enabled else "Off"
         detail = f" — {snap.pointer_detail}" if snap.pointer_detail and snap.pointer_enabled else ""
         self._set(self.ptr_state_lbl, text=f"{state_text}{detail}")
+
+        # Unlock tab
+        problem = self._ocr_problem  # None while still loading, "" when text recognition works
+        if problem:
+            self._set(self.unlock_lbl, text=f"Not available: {problem}")
+            self._set(self.unlock_dot, text_color=C["stopped"])
+            self._set(self.sw_unlock, state="disabled")
+            self._set(self.btn_check, text="Check now", state="disabled")
+        else:
+            status = snap.unlock_status or "—"
+            if status.startswith("Stopped") or snap.remote_locked:
+                dot = C["unavailable"] if status.startswith("Stopped") else C["paused"]
+            else:
+                dot = C["running"] if snap.remote_locked is False else C["stopped"]
+            self._set(self.unlock_lbl, text=status)
+            self._set(self.unlock_dot, text_color=dot)
+            checking = self.engine.checking
+            self._set(self.btn_check, text="Checking…" if checking else "Check now",
+                      state="disabled" if checking else "normal")
 
         # Log
         stamp = snap.events[-1].when if snap.events else None

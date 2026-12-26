@@ -24,6 +24,12 @@ Rules enforced here:
 * Pause/Stop cancel in-flight pointer glides and pending waits immediately.
 * Manual pointer movement moves the pointer feature to MANUAL; only an explicit
   user command (Resume pointer / Resume / Start) re-arms the real-pointer glides.
+* Auto-unlock (off by default): while running, the remote screen is checked for the
+  Windows lock screen every lock_check_s whenever it can be seen without changing focus,
+  and at every app switch (the moment the RDP window is in front).  A lock found is
+  unlocked at your next pause, exactly like a due switch (unlock.py).  After a password
+  that was not accepted it stops until the password is saved again; other failures back
+  off (1, 2, 4 ... 30 minutes).
 """
 
 from __future__ import annotations
@@ -44,6 +50,8 @@ from keyboard_navigation import (
 )
 from pointer_controller import ManualMovementMonitor, PointerController
 from focus_borrow import Borrow, FocusBorrower
+import unlock as ul
+from lock_screen import LockView, View
 from rdp_settings import HOOK_FULLSCREEN, HOOK_REMOTE, RdpKeyboardSettings, windows_keys_go_remote
 from screen_watch import SwitchWatcher
 from settings import Settings
@@ -101,6 +109,9 @@ class EngineConfig:
     pointer_rest_s: float = 3.0     # mouse must rest this long over the RDP window before arming
     action_gap_s: float = 0.5       # pause between the switch and the scroll action
     long_gap_s: float = 5.0         # a worker stall longer than this restarts countdowns
+    unlock_enabled: bool = False    # unlock the remote PC's lock screen with the saved password
+    lock_check_s: float = 30.0      # look for the remote lock screen this often (when it can be seen)
+    unlock_retry_s: float = 60.0    # never two unlock attempts closer than this; doubles after failures
 
     @classmethod
     def from_settings(cls, s: Settings, **overrides) -> "EngineConfig":
@@ -117,6 +128,7 @@ class EngineConfig:
             resume_policy=s.resume_policy,
             key_timing=s.key_timing,
             background_input=s.background_input,
+            unlock_enabled=s.unlock_enabled,
         )
         return replace(cfg, **overrides) if overrides else cfg
 
@@ -144,6 +156,8 @@ class Snapshot:
     events: tuple[LogEntry, ...]
     switch_note: str = ""
     switch_waiting: bool = False   # the app switch is due and waits for a short pause in your typing/mouse use
+    unlock_status: str = ""        # remote lock state / auto-unlock status, for the Unlock tab
+    remote_locked: bool | None = None  # last verdict: True locked, False not locked, None unknown
 
 
 _TERMINAL_TARGET_CODES = {CLOSED, REPLACED}
@@ -153,7 +167,13 @@ _BACKGROUND_CODES = {NOT_FOREGROUND, MINIMIZED}
 # A background switch that could not happen for one of these momentary reasons is retried soon.
 _RETRY_SOON = {"held", "user_active", "focus_changed", "activate_failed", "locked", "screensaver"}
 ACTIVATE_RETRY_S = 60.0
+UNLOCK_BACKOFF_MAX_S = 30 * 60.0
 _POINTER_POSTED_DETAIL = "Moving only the remote pointer — your mouse is never touched"
+
+
+def fmt_age(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    return f"{seconds} s" if seconds < 60 else f"{seconds // 60} min"
 
 
 class AutomationEngine:
@@ -161,8 +181,10 @@ class AutomationEngine:
                  pointer: PointerController, monitor: ManualMovementMonitor,
                  config: EngineConfig | None = None, clock=time.monotonic, cursor=None,
                  tick_s: float = 0.1, start_thread: bool = True, rdp_keys: RdpKeyboardSettings | None = None,
-                 screen_watcher: SwitchWatcher | None = None, focus: FocusBorrower | None = None):
+                 screen_watcher: SwitchWatcher | None = None, focus: FocusBorrower | None = None,
+                 unlocker: ul.RemoteUnlocker | None = None):
         self.inspector = inspector
+        self.unlocker = unlocker
         self.focus = focus or FocusBorrower(inspector)
         self.screen = screen_watcher or SwitchWatcher(inspector)
         self.rdp_keys = rdp_keys or RdpKeyboardSettings()
@@ -208,6 +230,19 @@ class AutomationEngine:
         self._last_fail_code = ""
         self._deferral_noted = False   # "app switch postponed" logged once per due switch
         self._switch_waiting = False   # a due switch is waiting for your pause
+        # Auto-unlock
+        self._lock_view: LockView | None = None   # last verdict about the remote screen
+        self._lock_seen: float | None = None      # wall-clock time of that verdict (for "checked N s ago")
+        self._lock_due: float | None = None       # next silent look for the lock screen
+        self._unlock_pending = False              # the remote PC is locked: unlock at the next pause
+        self._unlock_after = 0.0                  # no unlock attempt before this time
+        self._unlock_failures = 0                 # consecutive failed attempts (backoff)
+        self._unlock_note = ""                    # last unlock result, for the Unlock tab
+        self._unlock_deferral_noted = False
+        self._lock_episode_noted = False          # "locked but can't unlock" logged once per lock
+        self._check_until: float | None = None    # "Check now" requested, waiting for a pause
+        self._check_running = False
+        self._check_cancel = threading.Event()
 
         self._thread: threading.Thread | None = None
         if start_thread:
@@ -232,6 +267,10 @@ class AutomationEngine:
                 return False
             self._target = target
             self._shuffler = None
+            self._lock_view = self._lock_seen = None
+            self._unlock_pending = False
+            if self.unlocker is not None:
+                self.unlocker.watcher.forget()
             self.pointer.reset_anchor()
             if target is not None:
                 self._log("info", f"Target selected: {target.label()} ({target.kind})")
@@ -260,6 +299,15 @@ class AutomationEngine:
                 self._log("info", f"Pointer movement {'enabled' if cfg.pointer_enabled else 'disabled'}")
             elif cfg.pointer_interval_s != old.pointer_interval_s and self._ptr_due is not None:
                 self._ptr_due = now + cfg.pointer_interval_s
+            if cfg.unlock_enabled != old.unlock_enabled:
+                self._lock_due = None
+                self._unlock_pending = False
+                self._unlock_failures = 0
+                self._unlock_after = 0.0
+                self._lock_episode_noted = False
+                if self.unlocker is not None:
+                    self.unlocker.watcher.forget()
+                self._log("info", f"Auto-unlock {'switched on' if cfg.unlock_enabled else 'switched off'}")
         self._wake.set()
 
     def start(self) -> bool:
@@ -362,6 +410,40 @@ class AutomationEngine:
         """True from Test now until its keys have been sent (or it was cancelled)."""
         return self._test_until is not None or self._test_running
 
+    CHECK_TIMEOUT_S = 15.0
+
+    def check_lock_now(self) -> bool:
+        """Look at the remote screen as soon as you keep still (bringing the RDP window forward for a
+        moment if needed), report what it shows and, if it is locked and auto-unlock is on, unlock it.
+        Works in any state, like Test now."""
+        with self._lock:
+            if self._target is None:
+                self._detail = "Select your RDP window first"
+                self._log("warning", self._detail)
+                return False
+            self._check_cancel = threading.Event()
+            self._check_until = self._clock() + self.CHECK_TIMEOUT_S
+            self._detail = "Checking the remote screen: keep still for a moment…"
+            self._log("info", "Lock check requested: keep still for a moment")
+        self._wake.set()
+        return True
+
+    @property
+    def checking(self) -> bool:
+        return self._check_until is not None or self._check_running
+
+    def unlock_password_changed(self) -> None:
+        """A password was saved or forgotten: forget earlier failures and allow attempts again."""
+        with self._lock:
+            if self.unlocker is not None:
+                self.unlocker.reset()
+            self._unlock_failures = 0
+            self._unlock_after = 0.0
+            self._unlock_note = ""
+            self._lock_episode_noted = False
+            self._lock_due = None
+        self._wake.set()
+
     def snapshot(self) -> Snapshot:
         with self._lock:
             now = self._clock()
@@ -393,7 +475,36 @@ class AutomationEngine:
                 events=tuple(list(self._events)[-40:]),
                 switch_note=self._switch_note,
                 switch_waiting=self._switch_waiting and self._run == RunState.RUNNING and not self._unavailable,
+                unlock_status=self._unlock_status(),
+                remote_locked=None if self._lock_view is None or self._lock_view.view == View.UNKNOWN
+                else self._lock_view.locked,
             )
+
+    def _unlock_status(self) -> str:
+        """One line about the remote lock state for the Unlock tab (cheap: called by the UI poll)."""
+        u = self.unlocker
+        if u is None:
+            return "Not available in this build"
+        if not self._cfg.unlock_enabled:
+            return "Off"
+        if not u.has_password():
+            return "Save the remote PC's password below to use auto-unlock"
+        if u.blocked:
+            return f"Stopped: {u.blocked}. Save the password again to retry."
+        v = self._lock_view
+        age = f" · checked {fmt_age(time.time() - self._lock_seen)} ago" if self._lock_seen else ""
+        note = f" — {self._unlock_note}" if self._unlock_note else ""
+        if self._run != RunState.RUNNING:
+            base = "Watches the remote screen while automation runs (Start)"
+        elif v is None:
+            base = "Watching: checks while the RDP window is visible and at each app switch"
+        elif v.locked and self._unlock_pending:
+            base = f"Locked ({v.describe()}): unlocking at your next pause"
+        elif v.locked:
+            base = f"Locked ({v.describe()}){age}"
+        else:
+            base = f"Not locked{age}"
+        return base + note
 
     def shutdown(self) -> None:
         self.stop()
@@ -410,9 +521,13 @@ class AutomationEngine:
 
     def _cancel_test(self) -> None:
         self._test_cancel.set()
+        self._check_cancel.set()
         if self._test_until is not None:
             self._test_until = None
             self._log("info", "Test cancelled")
+        if self._check_until is not None:
+            self._check_until = None
+            self._log("info", "Lock check cancelled")
 
     def _begin_running(self, message: str) -> None:
         self._cancel = threading.Event()
@@ -425,6 +540,11 @@ class AutomationEngine:
         self._background = False
         self._deferral_noted = False
         self._switch_waiting = False
+        self._lock_due = None
+        self._unlock_pending = False
+        self._unlock_after = 0.0
+        self._unlock_failures = 0
+        self._unlock_deferral_noted = False
         if self._cfg.pointer_enabled:
             self._set_pointer(PointerState.ARMING, "Rest the mouse over the RDP window to arm")
         self._detail = "Waiting for the RDP window to become active…"
@@ -461,9 +581,16 @@ class AutomationEngine:
 
     def step(self) -> None:
         """One scheduler tick.  Called by the worker thread (or directly by tests)."""
+        try:
+            self._step()
+        finally:
+            # Measured from the end of a tick: the work inside one (reading the remote screen,
+            # an unlock) is never taken for a stall, only time lost between ticks (sleep).
+            self._last_step = self._clock()
+
+    def _step(self) -> None:
         now = self._clock()
         gap = 0.0 if self._last_step is None else now - self._last_step
-        self._last_step = now
         self.gate.observe()
 
         with self._lock:
@@ -481,6 +608,8 @@ class AutomationEngine:
         self._manage_hook(run, cfg)
         if self._test_until is not None:
             self._run_test(target, cfg, st)
+        if self._check_until is not None:
+            self._run_lock_check(target, cfg, st)
         if run != RunState.RUNNING:
             return
 
@@ -516,6 +645,8 @@ class AutomationEngine:
         self._note_mode(background)
 
         self._detect_manual()
+        if self._lock_tick(target, cfg, background):
+            return  # an unlock ran (or is waiting for your pause) this tick: nothing else is sent
         if cfg.keyboard_enabled and self._kb_due is not None and self._clock() >= self._kb_due:
             self._keyboard_cycle(target, cfg, background=background)
         self._pointer_tick(target, cfg, background)
@@ -698,6 +829,7 @@ class AutomationEngine:
         sent_any = False
         self._last_fail_code = ""
         borrow: Borrow | None = None
+        shot = None
         suspend = not background  # a focus change during a borrowed moment just postpones the switch
         try:
             if cancel.is_set() or not self._ready_to_switch(cfg):
@@ -706,6 +838,12 @@ class AutomationEngine:
                 borrow = self._bring_forward(target)
                 if borrow is None:
                     return sent_any
+                # Picture the remote screen now (a few ms) and read it once your window is back, so
+                # the RDP window stays in front no longer than before.  A lock seen there is unlocked
+                # at your next pause; the switch keys meanwhile do nothing on a lock screen.
+                shot = self._capture_for_lock(target, cfg)
+            elif self._unlock_first(target, cfg, cancel):
+                return sent_any  # the remote PC was locked: no switch/scroll into the lock screen
             area = before = None
             if not background and switch.keys and scrolling:
                 # Remember the screen so we can tell when the switched-to app has appeared.
@@ -740,6 +878,8 @@ class AutomationEngine:
                 self.focus.give_back(target, borrow)
                 with self._lock:
                     self._log("info", "Gave focus back to the window you were using")
+            if shot is not None:
+                self._lock_from_capture(target, cfg, shot)
             with self._lock:
                 if self._run == RunState.RUNNING and not self._unavailable and cfg.keyboard_enabled:
                     now = self._clock()
@@ -788,43 +928,302 @@ class AutomationEngine:
         return self.keyboard.send_chord(target, (scroll_key_for(cfg.scroll_key, down),), cfg.idle_guard_s,
                                         pacing=pacing, cancel=cancel)
 
-    def _ready_to_switch(self, cfg: EngineConfig) -> bool:
-        """A due switch waits for a short pause: no key or button held, no keyboard/mouse use for
-        idle_guard_s, and the PC unlocked.  Otherwise it is postponed and re-checked every retry_s."""
+    def _ready_to_switch(self, cfg: EngineConfig, purpose: str = "switch") -> bool:
+        """A due switch (or unlock) waits for a short pause: no key or button held, no keyboard/mouse
+        use for idle_guard_s, and the PC unlocked.  Otherwise it is postponed and re-checked every retry_s."""
         held = self.gate.held_keys() + self.gate.held_buttons()
         if held:
-            return self._defer("held", f"waiting until you release {', '.join(held)}")
+            return self._defer("held", f"waiting until you release {', '.join(held)}", purpose)
         self.gate.observe()
         if self.gate.user_active_within(cfg.idle_guard_s):
             return self._defer("user_active", f"waiting for a {cfg.idle_guard_s:g}-second pause in your "
-                                              "typing and mouse use")
+                                              "typing and mouse use", purpose)
         session = self.gate.session_verdict()
         if not session.ok:
-            return self._defer(session.code, session.message)
+            return self._defer(session.code, session.message, purpose)
         return True
 
-    def _bring_forward(self, target: RdpWindow) -> Borrow | None:
+    def _bring_forward(self, target: RdpWindow, purpose: str = "switch") -> Borrow | None:
         """Background mode: make the RDP window the active window for a moment."""
         marker = self.gate.activity_marker()
         borrow = self.focus.bring_forward(target)
         if not borrow.ok:
-            self._defer("activate_failed", f"{borrow.message}; trying again in a minute")
+            self._defer("activate_failed", f"{borrow.message}; trying again in a minute", purpose)
             return None  # never send keys unless the RDP window really is in front
         # The RDP client injects a couple of key events as it gets focus: that is not you typing.
         self.gate.absorb_input_since(marker)
         with self._lock:
-            self._log("info", "Brought the RDP window forward for a moment to switch apps")
+            self._log("info", "Brought the RDP window forward for a moment to "
+                              f"{'switch apps' if purpose == 'switch' else 'unlock the remote PC'}")
         return borrow
 
-    def _defer(self, code: str, why: str) -> bool:
+    def _defer(self, code: str, why: str, purpose: str = "switch") -> bool:
         with self._lock:
             self._last_fail_code = code
-            self._switch_waiting = True
-            self._detail = f"App switch due: {why}"
-            if not self._deferral_noted:
-                self._deferral_noted = True
-                self._log("info", f"App switch due, {why}")
+            if purpose == "switch":
+                self._switch_waiting = True
+                self._detail = f"App switch due: {why}"
+                if not self._deferral_noted:
+                    self._deferral_noted = True
+                    self._log("info", f"App switch due, {why}")
+            else:
+                self._detail = f"Unlock due: {why}"
+                if not self._unlock_deferral_noted:
+                    self._unlock_deferral_noted = True
+                    self._log("info", f"Unlock due, {why}")
         return False
+
+    # -- auto-unlock ----------------------------------------------------------------------------
+    def _unlock_ready(self, cfg: EngineConfig) -> bool:
+        return cfg.unlock_enabled and self.unlocker is not None and self.unlocker.available
+
+    def _unlock_blocker(self, target: RdpWindow) -> str | None:
+        """Why an unlock can't be attempted at all right now (None when it can)."""
+        u = self.unlocker
+        if u is None:
+            return "auto-unlock is not available"
+        if not u.available:
+            return u.problem or "Windows text recognition is not available"
+        if u.blocked:
+            return f"auto-unlock stopped: {u.blocked}. Save the password again to retry"
+        return u.check_password(target)
+
+    def _note_lock(self, view: LockView) -> None:
+        with self._lock:
+            if view.view == View.UNKNOWN:
+                return
+            self._lock_view = view
+            self._lock_seen = time.time()
+            if not view.locked:
+                self._lock_episode_noted = False
+                if self._unlock_failures:  # back to normal: a new lock gets a prompt attempt again
+                    self._unlock_failures = 0
+                    self._unlock_after = min(self._unlock_after, self._clock() + self._cfg.unlock_retry_s)
+
+    def _lock_tick(self, target: RdpWindow, cfg: EngineConfig, background: bool) -> bool:
+        """Look for the remote lock screen now and then; unlock a lock found at your next pause.
+        True when this tick was spent on an unlock (attempted, or waiting for your pause)."""
+        if not self._unlock_ready(cfg):
+            return False
+        now = self._clock()
+        with self._lock:
+            pending = self._unlock_pending
+        if pending:
+            if now < self._unlock_after:
+                return False
+            self._unlock_cycle(target, cfg, background)
+            return True
+        if self._lock_due is not None and now < self._lock_due:
+            return False
+        self._lock_due = now + cfg.lock_check_s
+        view = self.unlocker.watcher.look_silently(target)
+        if view is None:
+            return False  # can't be seen without bringing it forward: checked at the next app switch
+        self._note_lock(view)
+        if not view.locked:
+            return False
+        blocker = self._unlock_blocker(target)
+        with self._lock:
+            if blocker is None:
+                self._unlock_pending = True
+                self._unlock_deferral_noted = False
+                self._log("info", f"The remote PC is locked ({view.describe()}): unlocking it at your next pause")
+            elif not self._lock_episode_noted:
+                self._lock_episode_noted = True
+                self._log("warning", f"The remote PC is locked ({view.describe()}), but {blocker}")
+        return False
+
+    def _unlock_first(self, target: RdpWindow, cfg: EngineConfig, cancel: threading.Event) -> bool:
+        """At an app switch, with the RDP window in front: if the remote PC is locked, unlock it
+        instead of switching.  True when it was locked."""
+        if not self._unlock_ready(cfg):
+            return False
+        view = self.unlocker.watcher.look(target)
+        self._note_lock(view)
+        if not view.locked:
+            return False
+        blocker = self._unlock_blocker(target)
+        if blocker is not None:
+            with self._lock:
+                if not self._lock_episode_noted:
+                    self._lock_episode_noted = True
+                    self._log("warning", f"The remote PC is locked ({view.describe()}), but {blocker}; "
+                                         "app switches wait until it is unlocked")
+            return True
+        with self._lock:
+            self._detail = "Unlocking the remote PC — keep still…"
+            self._log("info", f"The remote PC is locked ({view.describe()}): unlocking it")
+        self._after_unlock(self.unlocker.run(target, cfg.idle_guard_s, cancel), cfg)
+        return True
+
+    def _capture_for_lock(self, target: RdpWindow, cfg: EngineConfig):
+        """Background app switch, RDP window just brought forward: a picture of the remote screen to
+        read once your window is back (None when auto-unlock isn't looking)."""
+        if not self._unlock_ready(cfg):
+            return None
+        try:
+            return self.unlocker.watcher.capture_front(target)
+        except Exception:
+            return None
+
+    def _lock_from_capture(self, target: RdpWindow, cfg: EngineConfig, shot) -> None:
+        """Read the picture taken at a background app switch; a lock found there is unlocked at your
+        next pause (by _lock_tick), like one found by the regular check."""
+        try:
+            view = self.unlocker.watcher.judge(shot)
+        except Exception as exc:  # never let reading the screen break app switching
+            with self._lock:
+                self._log("warning", f"Could not read the remote screen: {exc}")
+            return
+        self._note_lock(view)
+        if not view.locked:
+            return
+        blocker = self._unlock_blocker(target)
+        with self._lock:
+            if blocker is None:
+                if not self._unlock_pending:
+                    self._unlock_pending = True
+                    self._unlock_deferral_noted = False
+                    self._log("info", f"The remote PC is locked ({view.describe()}): unlocking it at your next pause")
+            elif not self._lock_episode_noted:
+                self._lock_episode_noted = True
+                self._log("warning", f"The remote PC is locked ({view.describe()}), but {blocker}")
+
+    def _unlock_cycle(self, target: RdpWindow, cfg: EngineConfig, background: bool) -> None:
+        """A lock was found: at your next pause bring the RDP window forward (if needed) and unlock."""
+        blocker = self._unlock_blocker(target)
+        if blocker is not None:
+            with self._lock:
+                self._unlock_pending = False
+                self._log("warning", f"Not unlocking: {blocker}")
+            return
+        if not self._ready_to_switch(cfg, purpose="unlock"):
+            return  # re-checked next tick
+        with self._lock:
+            cancel = self._cancel
+        borrow = None
+        try:
+            if background:
+                borrow = self._bring_forward(target, purpose="unlock")
+                if borrow is None:
+                    with self._lock:
+                        self._unlock_after = self._clock() + ACTIVATE_RETRY_S
+                    return
+            with self._lock:
+                self._detail = "Unlocking the remote PC — keep still…"
+            outcome = self.unlocker.run(target, cfg.idle_guard_s, cancel)
+        finally:
+            if borrow is not None:
+                self.focus.give_back(target, borrow)
+                with self._lock:
+                    self._log("info", "Gave focus back to the window you were using")
+        self._after_unlock(outcome, cfg)
+
+    def _after_unlock(self, outcome: ul.UnlockOutcome, cfg: EngineConfig) -> None:
+        with self._lock:
+            now = self._clock()
+            stamp = time.strftime("%H:%M")
+            self._unlock_deferral_noted = False
+            self._unlock_pending = False
+            code = outcome.code
+            if code == ul.UNLOCKED:
+                self._unlock_failures = 0
+                self._unlock_after = now + cfg.unlock_retry_s
+                self._unlock_note = f"last unlocked at {stamp}"
+                self._lock_view, self._lock_seen = LockView(View.UNLOCKED, "unlocked"), time.time()
+                self._lock_episode_noted = False
+                if self._run == RunState.RUNNING and cfg.keyboard_enabled and self._kb_due is not None:
+                    self._kb_due = now + cfg.interval_s  # typing the password was activity: fresh countdown
+                self._detail = "Unlocked the remote PC"
+            elif code == ul.NOT_LOCKED:
+                self._unlock_failures = 0
+                self._lock_view, self._lock_seen = LockView(View.UNLOCKED, outcome.message), time.time()
+            elif code == ul.INTERRUPTED:
+                self._unlock_pending = self._run == RunState.RUNNING  # try again at your next pause
+                self._unlock_after = now + cfg.retry_s
+                self._detail = outcome.message
+            elif self.unlocker is not None and self.unlocker.blocked:
+                self._unlock_note = f"stopped at {stamp}"
+                self._detail = "Auto-unlock stopped: the password was not accepted"
+            else:
+                self._unlock_failures += 1
+                delay = min(cfg.unlock_retry_s * 2 ** (self._unlock_failures - 1), UNLOCK_BACKOFF_MAX_S)
+                self._unlock_after = now + delay
+                self._unlock_note = f"couldn't unlock at {stamp}; next try in {fmt_age(delay)} or later"
+                self._detail = outcome.message
+            self._log("info" if outcome.ok else "warning", outcome.message)
+
+    def _run_lock_check(self, target: RdpWindow | None, cfg: EngineConfig, st: TargetStatus | None) -> None:
+        """Check now: look at the remote screen at the next pause, report, unlock if locked and on."""
+        with self._lock:
+            if self._check_until is None:
+                return
+            if self._clock() > self._check_until:
+                self._check_until = None
+                self._detail = "Lock check cancelled: the RDP window was not available within 15 s"
+                self._log("warning", self._detail)
+                return
+            if self.unlocker is None or not self.unlocker.available:
+                self._check_until = None
+                why = self.unlocker.problem if self.unlocker is not None else "not available in this build"
+                self._detail = f"Can't check the remote screen: {why}"
+                self._log("warning", self._detail)
+                return
+        if st is None or not st.ok:
+            with self._lock:
+                self._detail = f"Lock check waiting: {st.message if st else 'no RDP window selected'}"
+            return
+        session = self.gate.session_verdict()
+        if not session.ok:
+            with self._lock:
+                self._detail = f"Lock check waiting: {session.message}"
+            return
+        since = self.gate.seconds_since_user_activity()
+        if since is not None and since < self.TEST_REST_S:
+            with self._lock:
+                self._detail = "Checking the remote screen: keep still for a moment…"
+            return
+        with self._lock:
+            self._check_until = None
+            self._check_running = True
+            cancel = self._check_cancel
+        borrow = None
+        try:
+            if st.code == BACKGROUND:
+                marker = self.gate.activity_marker()
+                borrow = self.focus.bring_forward(target)
+                if not borrow.ok:
+                    with self._lock:
+                        self._detail = f"Lock check: {borrow.message}"
+                        self._log("warning", self._detail)
+                    borrow = None
+                    return
+                self.gate.absorb_input_since(marker)
+            view = self.unlocker.watcher.look(target)
+            self._note_lock(view)
+            with self._lock:
+                self._detail = f"Remote screen: {view.describe()}"
+                layout = "; lock-screen layout" if view.locked and view.lock_like else ""
+                self._log("info", f"Remote screen: {view.describe()} ({view.reason}{layout})")
+            if not view.locked:
+                return
+            if not cfg.unlock_enabled:
+                with self._lock:
+                    self._log("info", "Switch on auto-unlock (Unlock tab) to have RDP Nexus unlock it")
+                return
+            blocker = self._unlock_blocker(target)
+            if blocker is not None:
+                with self._lock:
+                    self._log("warning", f"Not unlocking: {blocker}")
+                return
+            with self._lock:
+                self._detail = "Unlocking the remote PC — keep still…"
+            self._after_unlock(self.unlocker.run(target, 1.0, cancel), cfg)
+        finally:
+            if borrow is not None:
+                self.focus.give_back(target, borrow)
+            with self._lock:
+                self._check_running = False
 
     def _record(self, r: ActionResult, suspend: bool = True) -> bool:
         with self._lock:

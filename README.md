@@ -79,6 +79,7 @@ All dependencies, libraries, and Python runtimes are completely built into the a
 - **Gentle pointer movement**: small, smooth glides that stay inside the RDP window's client area, with an adjustable range (default 20 px) and no clicks, ever.
 - **Your input always wins**: while the RDP window is active, touching your mouse over it immediately pauses automated movement of your pointer until you resume it, and recent keyboard or mouse activity skips that cycle.
 - **Test now**: run one switch + scroll immediately to verify client compatibility without waiting for the timer.
+- **Auto-unlock** (off by default): when the remote PC shows its Windows lock screen, RDP Nexus types the password you saved in the **Unlock** tab and carries on. See *Remote Lock Screen* below.
 - **Key timing** (Normal / Slow) adapts to laggy or high-latency remote connections.
 - Per-user settings, optional launch at sign-in (off by default), per-user installer needing no admin rights, and a portable exe.
 
@@ -124,10 +125,38 @@ Scroll: Page Down/Page Up, Arrow Down/Up, mouse wheel (or Off), with direction *
   RDP window is never brought forward for this.
 - Stays strictly inside the RDP window area and never clicks, drags, or types.
 
+### Remote Lock Screen (Auto-Unlock)
+Turn it on in **▾ → Unlock**: switch on **Unlock the remote PC when it locks**, type the remote PC's Windows
+password and press **Save**. **Check now** shows what RDP Nexus sees on the remote screen (in the Log tab) and,
+if it is locked, unlocks it, so you can try it right away.
+
+- **How it knows:** RDP only sends pictures, so RDP Nexus reads the RDP window with Windows' own text
+  recognition (offline, on this PC) and recognises the screens Windows shows while locked: the big clock,
+  *Press Ctrl + Alt + Delete to unlock*, the empty **Password** / **PIN** box, *The password is incorrect*.
+  The text it reads is used for this decision only: never saved or logged.
+- **When it looks:** while automation runs, every 30 seconds when the RDP window can be seen, and every time it
+  comes forward for an app switch. A minimized RDP window can't be seen, so then the lock is found at the next
+  app switch. It unlocks at your next 3-second pause, like an app switch.
+- **What it sends:** Ctrl (or Ctrl+Alt+End, the Remote Desktop key for Ctrl+Alt+Delete) to get past the clock or
+  the *Press Ctrl + Alt + Delete* prompt, then the saved password and Enter, then it watches for the desktop.
+- **Only into the real lock screen:** a password box it didn't bring up itself (many work PCs show just the
+  picture, the name and the box) is checked first: RDP Nexus sends Ctrl+Alt+End and watches. On a locked PC the
+  box stays, and only then is the password typed. On an unlocked PC Windows opens its options screen instead,
+  which RDP Nexus closes again without typing anything. A lookalike, such as a web sign-in page in the remote
+  browser, never gets the password.
+- **Never a second guess:** if the remote PC says the password is incorrect, or still shows the lock screen
+  after it was typed, auto-unlock stops until you save the password again, so your account is never locked out.
+- **Stored encrypted:** the password is encrypted for your Windows account (DPAPI), kept apart from your settings,
+  never shown or logged, and deleted when you uninstall.
+- The remote lock screen must be in **English**, and the remote PC must use the **same keyboard layout** as this
+  PC. Use auto-unlock only where your organisation allows it; your own PC's lock is never bypassed (nothing is
+  typed while it is locked).
+
 ### Input Isolation Safeguards
 - **Explicit target**: Only valid Remote Desktop session windows (`mstsc.exe` / `msrdc.exe`) are accepted. Local windows are completely ignored.
 - **Pre-action validation**: Re-verifies the window handle, connection state and responsiveness before every single event.
 - **Fail closed**: Real key presses stop the instant the RDP window stops being the active window or you touch the keyboard or mouse; held keys are always released, and in background mode your window gets focus back.
+- **Auto-unlock is opt-in**: its keys (Ctrl, Ctrl+Alt+End, Esc, Backspace, Enter and the saved password) are sent only when it is switched on, the remote lock screen is recognised and the RDP window is in front, through the same per-key checks.
 
 ---
 
@@ -136,6 +165,7 @@ Scroll: Page Down/Page Up, Arrow Down/Up, mouse wheel (or Off), with direction *
 | What | Where |
 | --- | --- |
 | Settings (JSON) | `%APPDATA%\RDP Nexus\settings.json` |
+| Auto-unlock password (encrypted, only if you saved one) | `%APPDATA%\RDP Nexus\unlock.dat` (**Unlock → Forget** deletes it; uninstalling does too) |
 | Logs | `%LOCALAPPDATA%\RDP Nexus\logs\` (Options → Log → *Open log folder*) |
 | Installed program | `%LOCALAPPDATA%\Programs\RDP Nexus\` |
 | Launch at sign-in | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `RDP Nexus` |
@@ -154,6 +184,15 @@ Scroll: Page Down/Page Up, Arrow Down/Up, mouse wheel (or Off), with direction *
   Ensure the remote session is connected (not just the initial connection dialog) and press the ⟳ refresh button.
 - **App switching does nothing:**
   Use **Keys → Test now** and view the **Log** tab. If more than one app is open in your remote session, try setting **Options → Key timing → Slow**.
+- **The remote PC stays locked:**
+  Press **Unlock → Check now** and read the **Log** tab: it says what the remote screen shows. If the RDP window
+  is minimized, the lock is only found at the next app switch. The remote lock screen must be in English.
+- **"Auto-unlock stopped: the password was not accepted":**
+  Save the right password again (**Unlock → Save**); that switches it back on. Check that this PC and the remote
+  PC use the same keyboard layout.
+- **Unlock tab says *Not available*:**
+  Windows text recognition needs an English language installed (**Settings → Time & language → Language &
+  region → Add a language → English**).
 - **Windows SmartScreen warning:**
   The executable is unsigned. Click *More info → Run anyway*.
 - **"Blocked by Windows":**
@@ -185,7 +224,7 @@ from a fresh copy: it only packages the program that `build_windows.bat` builds 
 
 ### Publishing a release
 1. Bump `APP_VERSION` in `src/app_info.py` and add `docs/releases/v<version>.md`.
-2. Commit, then tag and push: `git tag v1.0.10` and `git push origin v1.0.10`.
+2. Commit, then tag and push: `git tag v1.0.11` and `git push origin v1.0.11`.
 3. GitHub Actions (*Build and release*) tests and builds everything on GitHub's own Windows machine,
    checks the tag matches `APP_VERSION`, and publishes the Release with the installer, the portable exe,
    `SHA256SUMS.txt` and `RDPNexus-setup.exe` (the file behind the one-click download link).

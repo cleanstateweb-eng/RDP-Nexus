@@ -1,7 +1,8 @@
 """Minimal ctypes bindings for the documented Win32 APIs RDP Nexus relies on.
 
-Only user32 / kernel32 / dwmapi functions are used, every one of them with
-explicit argtypes/restype so 64-bit handles are never truncated.  Keyboard input
+Only user32 / kernel32 / dwmapi / gdi32 functions are used, every one of them with
+explicit argtypes/restype so 64-bit handles are never truncated.  gdi32 is only
+used to read the RDP window's pixels (PrintWindow) for remote lock-screen detection.  Keyboard input
 goes only through SendInput (the documented, foreground-routed input path), and
 only while the RDP window is the active window.  The only window messages posted
 to another process are the remote-pointer mouse moves of background mode, and
@@ -16,6 +17,7 @@ from ctypes import wintypes
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 dwmapi = ctypes.WinDLL("dwmapi")
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 
 ULONG_PTR = ctypes.c_size_t
 LRESULT = ctypes.c_ssize_t
@@ -86,8 +88,14 @@ VK_XBUTTON2 = 0x06
 VK_SHIFT = 0x10
 VK_CONTROL = 0x11
 VK_MENU = 0x12
+VK_CAPITAL = 0x14
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
+
+MAPVK_VK_TO_VSC_EX = 4
+PW_RENDERFULLCONTENT = 0x00000002  # PrintWindow: capture DirectX/DWM-composed content too
+DIB_RGB_COLORS = 0
+BI_RGB = 0
 
 
 # --- structures --------------------------------------------------------------
@@ -146,6 +154,14 @@ class MONITORINFO(ctypes.Structure):
 
 class LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD)]
 
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -214,6 +230,13 @@ GetParent = _bind(user32, "GetParent", wintypes.HWND, wintypes.HWND)
 ShowWindow = _bind(user32, "ShowWindow", wintypes.BOOL, wintypes.HWND, ctypes.c_int)
 MessageBoxW = _bind(user32, "MessageBoxW", ctypes.c_int, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
                     wintypes.UINT)
+GetKeyState = _bind(user32, "GetKeyState", ctypes.c_short, ctypes.c_int)
+GetKeyboardLayout = _bind(user32, "GetKeyboardLayout", wintypes.HKL, wintypes.DWORD)
+VkKeyScanExW = _bind(user32, "VkKeyScanExW", ctypes.c_short, wintypes.WCHAR, wintypes.HKL)
+MapVirtualKeyExW = _bind(user32, "MapVirtualKeyExW", wintypes.UINT, wintypes.UINT, wintypes.UINT, wintypes.HKL)
+GetWindowDC = _bind(user32, "GetWindowDC", wintypes.HDC, wintypes.HWND)
+ReleaseDC = _bind(user32, "ReleaseDC", ctypes.c_int, wintypes.HWND, wintypes.HDC)
+PrintWindow = _bind(user32, "PrintWindow", wintypes.BOOL, wintypes.HWND, wintypes.HDC, wintypes.UINT)
 if hasattr(user32, "GetWindowLongPtrW"):
     GetWindowLongPtrW = _bind(user32, "GetWindowLongPtrW", ctypes.c_ssize_t, wintypes.HWND, ctypes.c_int)
     SetWindowLongPtrW = _bind(user32, "SetWindowLongPtrW", ctypes.c_ssize_t, wintypes.HWND, ctypes.c_int,
@@ -237,6 +260,16 @@ DwmGetWindowAttribute = _bind(dwmapi, "DwmGetWindowAttribute", ctypes.c_long, wi
                               wintypes.LPVOID, wintypes.DWORD)
 DwmSetWindowAttribute = _bind(dwmapi, "DwmSetWindowAttribute", ctypes.c_long, wintypes.HWND, wintypes.DWORD,
                               wintypes.LPCVOID, wintypes.DWORD)
+
+# --- gdi32 (PrintWindow capture of the RDP window while it is behind other windows) ---------
+CreateCompatibleDC = _bind(gdi32, "CreateCompatibleDC", wintypes.HDC, wintypes.HDC)
+CreateCompatibleBitmap = _bind(gdi32, "CreateCompatibleBitmap", wintypes.HBITMAP, wintypes.HDC, ctypes.c_int,
+                               ctypes.c_int)
+SelectObject = _bind(gdi32, "SelectObject", wintypes.HGDIOBJ, wintypes.HDC, wintypes.HGDIOBJ)
+DeleteObject = _bind(gdi32, "DeleteObject", wintypes.BOOL, wintypes.HGDIOBJ)
+DeleteDC = _bind(gdi32, "DeleteDC", wintypes.BOOL, wintypes.HDC)
+GetDIBits = _bind(gdi32, "GetDIBits", ctypes.c_int, wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+                  wintypes.LPVOID, ctypes.POINTER(BITMAPINFOHEADER), wintypes.UINT)
 
 
 # --- small helpers -------------------------------------------------------------
@@ -271,6 +304,55 @@ def cursor_pos() -> tuple[int, int]:
 
 def key_is_down(vk: int) -> bool:
     return bool(GetAsyncKeyState(vk) & 0x8000)
+
+
+def caps_lock_on() -> bool:
+    return bool(GetKeyState(VK_CAPITAL) & 1)
+
+
+def keyboard_layout_of(hwnd: int) -> int:
+    """The keyboard layout (HKL) of the thread that owns `hwnd`, as an int (0 = this thread's)."""
+    thread = int(GetWindowThreadProcessId(hwnd, None)) if hwnd else 0
+    return int(GetKeyboardLayout(thread) or 0)
+
+
+def print_window_bgra(hwnd: int) -> tuple[int, int, int, int, bytes] | None:
+    """(left, top, width, height, BGRA pixels) of a whole window rendered by PrintWindow, or None.
+
+    Works while the window is covered by other windows (DWM keeps its contents); a minimized
+    window has nothing to render.  Read-only: the window's state and focus are not touched.
+    """
+    r = wintypes.RECT()
+    if not GetWindowRect(hwnd, ctypes.byref(r)):
+        return None
+    width, height = r.right - r.left, r.bottom - r.top
+    if width <= 0 or height <= 0 or width * height > 64_000_000:
+        return None
+    wdc = GetWindowDC(hwnd)
+    if not wdc:
+        return None
+    mdc = bmp = old = None
+    try:
+        mdc = CreateCompatibleDC(wdc)
+        bmp = CreateCompatibleBitmap(wdc, width, height)
+        if not mdc or not bmp:
+            return None
+        old = SelectObject(mdc, bmp)
+        if not PrintWindow(hwnd, mdc, PW_RENDERFULLCONTENT):
+            return None
+        info = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB, 0, 0, 0, 0, 0)
+        buf = ctypes.create_string_buffer(width * height * 4)
+        if GetDIBits(mdc, bmp, 0, height, buf, ctypes.byref(info), DIB_RGB_COLORS) != height:
+            return None
+        return r.left, r.top, width, height, buf.raw
+    finally:
+        if old:
+            SelectObject(mdc, old)
+        if bmp:
+            DeleteObject(bmp)
+        if mdc:
+            DeleteDC(mdc)
+        ReleaseDC(hwnd, wdc)
 
 
 def virtual_screen() -> tuple[int, int, int, int]:

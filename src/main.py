@@ -61,25 +61,33 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, AttributeError):
         pass
 
+    from credentials import CredentialStore
     from input_safety import InjectionLedger, SafetyGate
     from keyboard_navigation import KeyboardNavigator
+    from lock_screen import LockWatcher
+    from ocr import TextReader
     from pointer_controller import ManualMovementMonitor, PointerController
     from scheduler import AutomationEngine, EngineConfig
     from settings import SettingsStore
     from ui import NexusPanel
+    from unlock import RemoteUnlocker
     from window_detection import WindowInspector
 
     store = SettingsStore()
     settings = store.load()
+    credentials = CredentialStore()
     inspector = WindowInspector()
     ledger = InjectionLedger()
     gate = SafetyGate(inspector, ledger)
     monitor = ManualMovementMonitor()
     keyboard = KeyboardNavigator(gate, ledger)
     pointer = PointerController(inspector, gate, ledger, monitor)
-    engine = AutomationEngine(inspector, gate, keyboard, pointer, monitor, EngineConfig.from_settings(settings))
+    unlocker = RemoteUnlocker(keyboard, LockWatcher(inspector, TextReader()), credentials.load,
+                              has_password=credentials.has_password)
+    engine = AutomationEngine(inspector, gate, keyboard, pointer, monitor, EngineConfig.from_settings(settings),
+                              unlocker=unlocker)
 
-    app = NexusPanel(store, engine, inspector, start_hidden=args.minimized)
+    app = NexusPanel(store, engine, inspector, credentials=credentials, start_hidden=args.minimized)
     try:
         app.mainloop()
     finally:
